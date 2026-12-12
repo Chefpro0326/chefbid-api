@@ -1767,7 +1767,7 @@ function normUnit(u) {
 function unitInfo(u) {
   const t = normUnit(u);
   if(!t || t === 'n a') return null;
-  const num = parseFloat((t.match(/(\d+(?:\.\d+)?)/)||[])[1]) || 1;
+  const num = parseFloat((String(u).match(/(\d+(?:\.\d+)?)/)||[])[1]) || 1;   // read decimals before normName drops the dot
   const W = { lb:16, oz:1, kg:35.274, g:0.035274 };
   const V = { gallon:128, quart:32, qt:32, pint:16, pt:16, liter:33.814, l:33.814, ml:0.033814, 'fl oz':1 };
   if(/\bfl oz\b/.test(t)) return { dim:'vol', n:num };
