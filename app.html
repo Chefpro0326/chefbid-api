@@ -988,25 +988,35 @@ body {
           <div class="page-title">Vendor Price Tracker</div>
           <div class="page-sub">DOLLAR COST AVERAGING · BEST BUY ANALYSIS</div>
         </div>
-        <button class="btn-primary btn-sm" onclick="showAddVendorModal()">+ Log Price</button>
+        <button class="btn-primary btn-sm" onclick="document.getElementById('vlVendor').focus()">+ Log Price</button>
       </div>
       <div class="card">
         <div class="card-head">📈 Add Price Entry</div>
         <div class="grid4" id="vendorLogGrid">
           <div class="field"><label>Vendor</label><input type="text" id="vlVendor" placeholder="Sysco"></div>
           <div class="field"><label>Ingredient</label><input type="text" id="vlIngredient" placeholder="Chicken Breast"></div>
-          <div class="field"><label>Price / Unit ($)</label><input type="number" id="vlPrice" placeholder="3.49" step="0.01"></div>
-          <div class="field"><label>Unit</label><select id="vlUnit"><option>lb</option><option>oz</option><option>kg</option><option>each</option><option>case</option><option>gallon</option><option>dozen</option></select></div>
+          <div class="field"><label>Price ($)</label><input type="number" id="vlPrice" placeholder="3.49" step="0.01"></div>
+          <div class="field"><label>Unit (what one price buys)</label><input type="text" id="vlUnit" list="vlUnitList" placeholder="35 lb jug"><datalist id="vlUnitList"><option value="lb"><option value="oz"><option value="each"><option value="dozen"><option value="gallon"><option value="case"><option value="35 lb jug"><option value="case of 24"><option value="10 lb bag"><option value="5 lb bag"><option value="pack of 12"></datalist></div>
         </div>
         <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
           <button class="btn-primary btn-sm" onclick="logVendorPrice()">Log Price</button>
-          <span style="font-size:0.78rem;color:var(--ink-dim);align-self:center">Date auto-recorded. Track prices over time to see trends.</span>
+          <span style="font-size:0.78rem;color:var(--ink-dim);align-self:center">Date auto-recorded. <span id="vendorSyncNote">Prices are saved to your account, so they show on every device.</span></span>
         </div>
+      </div>
+      <div class="card">
+        <div class="card-head">🧾 Import a Sam's Club Receipt</div>
+        <div style="font-size:0.82rem;color:var(--ink-dim);margin-bottom:8px">Open a Sam's Club receipt email, copy all of it, and paste it here. You can also paste a list, one item per line: <b>Item | price | unit</b> (for example <b>Peanut Oil | 44.98 | 35 lb jug</b>).</div>
+        <textarea id="receiptText" rows="5" style="width:100%;font:inherit;font-size:0.85rem;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--ink)" placeholder="Paste the receipt here"></textarea>
+        <div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap">
+          <button class="btn-primary btn-sm" onclick="readReceipt()">Read Receipt</button>
+          <span style="font-size:0.78rem;color:var(--ink-dim);align-self:center">Receipts don't show pack sizes, so fill in the unit for each item before adding.</span>
+        </div>
+        <div id="receiptReview" style="display:none;margin-top:12px;overflow-x:auto"></div>
       </div>
       <div class="mono-label">PRICE HISTORY & AVERAGES</div>
       <div class="card" style="overflow-x:auto">
         <table class="vendor-table" id="vendorTable">
-          <thead><tr><th>Ingredient</th><th>Vendor</th><th>Latest Price</th><th>Avg Price</th><th>Unit</th><th>Entries</th><th>Date</th></tr></thead>
+          <thead><tr><th>Ingredient</th><th>Vendor</th><th>Latest Price</th><th>Avg Price</th><th>Unit</th><th>Entries</th><th>Date</th><th></th></tr></thead>
           <tbody id="vendorTableBody"></tbody>
         </table>
         <div id="vendorEmpty" style="text-align:center;padding:32px;color:var(--ink-dim);font-size:0.85rem">No vendor data yet. Log your first price above.</div>
@@ -1585,11 +1595,13 @@ function loginUser(user) {
   checkUpgradeReturn(); // handle return from Stripe checkout
   refreshDashboard();
   renderVendorTable();
+  loadPricesFromAccount();
 }
 
 async function doLogout() {
   try { await SB.auth.signOut(); } catch(e) {}
   currentUser = null;
+  pricesLoaded = false;
   eventsCache = [];
   usageCache = { event_count: 0, fingerprints: [] };
   document.getElementById('appShell').style.display = 'none';
@@ -1753,7 +1765,7 @@ function normUnit(u) {
 function unitInfo(u) {
   const t = normUnit(u);
   if(!t || t === 'n a') return null;
-  const num = parseFloat((t.match(/(\d+(?:\.\d+)?)/)||[])[1]) || 1;
+  const num = parseFloat((String(u).match(/(\d+(?:\.\d+)?)/)||[])[1]) || 1;   // read decimals before normName drops the dot
   const W = { lb:16, oz:1, kg:35.274, g:0.035274 };
   const V = { gallon:128, quart:32, qt:32, pint:16, pt:16, liter:33.814, l:33.814, ml:0.033814, 'fl oz':1 };
   if(/\bfl oz\b/.test(t)) return { dim:'vol', n:num };
@@ -2757,16 +2769,158 @@ function logVendorPrice() {
   const vendor = document.getElementById('vlVendor').value.trim();
   const ingredient = document.getElementById('vlIngredient').value.trim();
   const price = parseFloat(document.getElementById('vlPrice').value);
-  const unit = document.getElementById('vlUnit').value;
-  if(!vendor||!ingredient||!price) { showToast('Fill all vendor fields first.'); return; }
+  const unit = document.getElementById('vlUnit').value.trim();
+  if(!vendor||!ingredient||!price||!unit) { showToast('Fill all vendor fields first.'); return; }
   const vendors = DB.get('vendors_'+currentUser.email) || [];
   vendors.push({ vendor, ingredient, price, unit, date: new Date().toISOString().split('T')[0] });
   DB.set('vendors_'+currentUser.email, vendors);
+  savePricesToAccount();
   document.getElementById('vlVendor').value='';
   document.getElementById('vlIngredient').value='';
   document.getElementById('vlPrice').value='';
+  document.getElementById('vlUnit').value='';
   renderVendorTable();
   showToast('✓ Price logged!');
+}
+
+// ── Save tracker prices to the user's account (shows on every device) ──
+function escHtml(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
+function priceKey(v) { return [normName(v.ingredient), normName(v.vendor), v.date || '', Number(v.price).toFixed(2), normUnit(v.unit)].join('|'); }
+function setSyncNote(t) { const el = document.getElementById('vendorSyncNote'); if(el) el.textContent = t; }
+let pricesLoaded = false;
+async function loadPricesFromAccount() {
+  if(!currentUser) return;
+  const email = currentUser.email;
+  try {
+    const res = await fetch(AI_URL + '/api/prices', { headers: await authHeaders() });
+    const data = await res.json();
+    if(!res.ok) throw new Error(data.error?.message || res.status);
+    if(!currentUser || currentUser.email !== email) return;
+    // First time on this device, or changes that never reached the account:
+    // add this device's prices. Otherwise the account copy wins, so an item
+    // removed on another device stays removed.
+    const local = DB.get('vendors_'+email) || [];
+    const mergeLocal = !DB.get('prices_synced_'+email) || DB.get('prices_dirty_'+email);
+    const merged = [...(data.prices || [])];
+    const seen = new Set(merged.map(priceKey));
+    let added = 0;
+    if(mergeLocal) local.forEach(v => { if(v && v.price && !seen.has(priceKey(v))) { merged.push(v); seen.add(priceKey(v)); added++; } });
+    DB.set('vendors_'+email, merged);
+    DB.set('prices_synced_'+email, true);
+    pricesLoaded = true;
+    setSyncNote('Prices are saved to your account, so they show on every device.');
+    renderVendorTable(); refreshDashboard();
+    if(added) savePricesToAccount(); else DB.del('prices_dirty_'+email);
+  } catch(e) {
+    console.error('load prices', e);
+    setSyncNote('Could not reach your account just now. Prices are saved on this device for now.');
+  }
+}
+async function savePricesToAccount() {
+  if(!currentUser) return;
+  DB.set('prices_dirty_'+currentUser.email, true);
+  if(!pricesLoaded) { await loadPricesFromAccount(); return; }
+  try {
+    const res = await fetch(AI_URL + '/api/prices', { method: 'POST', headers: await authHeaders(),
+      body: JSON.stringify({ prices: DB.get('vendors_'+currentUser.email) || [] }) });
+    const data = await res.json();
+    if(!res.ok) throw new Error(data.error?.message || res.status);
+    DB.del('prices_dirty_'+currentUser.email);
+    setSyncNote('Prices are saved to your account, so they show on every device.');
+  } catch(e) {
+    console.error('save prices', e);
+    setSyncNote('Saved on this device. Could not reach your account, so it will try again next time.');
+  }
+}
+function removeVendorItem(ing, ven) {
+  if(!currentUser) return;
+  ing = decodeURIComponent(ing); ven = decodeURIComponent(ven);
+  if(!confirm('Remove all prices for ' + ing + ' at ' + ven + '?')) return;
+  const vendors = (DB.get('vendors_'+currentUser.email) || []).filter(v => !(v.ingredient === ing && v.vendor === ven));
+  DB.set('vendors_'+currentUser.email, vendors);
+  savePricesToAccount();
+  renderVendorTable(); refreshDashboard();
+}
+
+// ── Sam's Club receipt import ──
+// Reads a pasted Sam's Club receipt email (item name, Item #, Qty, line price)
+// or simple lines "Item | price | unit".
+function parseReceipt(text) {
+  const lines = String(text || '').split(/\r?\n/).map(l => l.replace(/[|*#]/g, ' ').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const items = [];
+  let date = new Date().toISOString().split('T')[0];
+  const dm = String(text).match(/(?:Date and Time|Date)\s*[\s|]*\w{3},\s*(\w{3})\s+(\d{1,2})/i);
+  if(dm) {
+    const mi = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'].indexOf(dm[1].toLowerCase().slice(0,3));
+    if(mi >= 0) {
+      const now = new Date(); let y = now.getFullYear();
+      if(mi > now.getMonth()) y--;
+      date = `${y}-${String(mi+1).padStart(2,'0')}-${String(dm[2]).padStart(2,'0')}`;
+    }
+  }
+  // Simple list lines: name | price | unit (vendor defaults to Sam's Club)
+  String(text || '').split(/\r?\n/).forEach(l => {
+    const parts = l.split('|').map(x => x.trim());
+    if(parts.length >= 2 && parts.length <= 4 && /^\$?\d+(\.\d+)?$/.test(parts[1]) && /[a-z]/i.test(parts[0])) {
+      items.push({ ingredient: parts[0], qty: 1, price: parseFloat(parts[1].replace('$','')), unit: parts[2] || '', vendor: parts[3] || "Sam's Club" });
+    }
+  });
+  if(items.length) return { date, items };
+  for(let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^Item\s+(\d{6,})$/i);
+    if(!m) continue;
+    const name = lines[i-1];
+    let qty = 1, price = null;
+    for(let j = i+1; j < Math.min(i+6, lines.length); j++) {
+      const q = lines[j].match(/^Qty\s+(\d+(?:\.\d+)?)/i); if(q) qty = parseFloat(q[1]);
+      const pm = lines[j].match(/^-?\$(\d[\d,]*\.\d{2})$/); if(pm) { price = parseFloat(pm[1].replace(/,/g,'')); break; }
+    }
+    if(!name || price == null || /^(subtotal|total)/i.test(name)) continue;
+    const title = name.toLowerCase().replace(/\b[a-z]/g, ch => ch.toUpperCase());
+    items.push({ ingredient: title, qty, price: Math.round(price / (qty || 1) * 100) / 100, unit: '', vendor: "Sam's Club" });
+  }
+  return { date, items };
+}
+let receiptRows = [], receiptDate = '';
+function readReceipt() {
+  const { date, items } = parseReceipt(document.getElementById('receiptText').value);
+  const box = document.getElementById('receiptReview');
+  if(!items.length) { box.style.display = 'block'; box.innerHTML = '<div style="color:var(--red);font-size:0.85rem">No items found. Paste the whole receipt email, or lines like Peanut Oil | 44.98 | 35 lb jug.</div>'; return; }
+  receiptRows = items; receiptDate = date;
+  box.style.display = 'block';
+  box.innerHTML = `<div style="font-size:0.82rem;margin-bottom:6px">Found ${items.length} item${items.length===1?'':'s'} from ${escHtml(date)}. Untick anything that isn't food, then check each name and unit.</div>
+    <table class="vendor-table"><thead><tr><th>Add</th><th>Ingredient</th><th>Price each</th><th>Unit (pack size)</th><th>Vendor</th></tr></thead><tbody>` +
+    items.map((it, i) => `<tr>
+      <td><input type="checkbox" id="rcOn${i}" checked></td>
+      <td><input type="text" id="rcName${i}" value="${escHtml(it.ingredient)}" style="width:100%"></td>
+      <td><input type="number" id="rcPrice${i}" value="${it.price.toFixed(2)}" step="0.01" style="width:90px"></td>
+      <td><input type="text" id="rcUnit${i}" value="${escHtml(it.unit)}" list="vlUnitList" placeholder="35 lb jug" style="width:120px"></td>
+      <td><input type="text" id="rcVendor${i}" value="${escHtml(it.vendor)}" style="width:110px"></td>
+    </tr>`).join('') +
+    `</tbody></table><div style="margin-top:10px"><button class="btn-primary btn-sm" onclick="addReceiptItems()">Add to Tracker</button></div>`;
+}
+function addReceiptItems() {
+  if(!currentUser) return;
+  const vendors = DB.get('vendors_'+currentUser.email) || [];
+  let added = 0, missingUnit = 0;
+  receiptRows.forEach((it, i) => {
+    if(!document.getElementById('rcOn'+i)?.checked) return;
+    const ingredient = document.getElementById('rcName'+i).value.trim();
+    const price = parseFloat(document.getElementById('rcPrice'+i).value);
+    const unit = document.getElementById('rcUnit'+i).value.trim();
+    const vendor = document.getElementById('rcVendor'+i).value.trim() || "Sam's Club";
+    if(!ingredient || !price) return;
+    if(!unit) { missingUnit++; return; }
+    const entry = { vendor, ingredient, price, unit, date: receiptDate, source: 'receipt' };
+    if(vendors.some(v => priceKey(v) === priceKey(entry))) return;
+    vendors.push(entry); added++;
+  });
+  if(missingUnit) { showToast('Fill in the unit (pack size) for every ticked item first.'); if(!added) return; }
+  DB.set('vendors_'+currentUser.email, vendors);
+  savePricesToAccount();
+  renderVendorTable(); refreshDashboard();
+  if(!missingUnit) { document.getElementById('receiptReview').style.display = 'none'; document.getElementById('receiptText').value = ''; }
+  showToast(`✓ Added ${added} price${added===1?'':'s'} from the receipt.`);
 }
 
 function renderVendorTable() {
@@ -2795,13 +2949,14 @@ function renderVendorTable() {
     const avg = (g.prices.reduce((a,b)=>a+b,0)/g.prices.length).toFixed(2);
     const isBest = g.price === byIngredient[g.ingredient];
     return `<tr>
-      <td>${g.ingredient}</td>
-      <td>${g.vendor}</td>
+      <td>${escHtml(g.ingredient)}</td>
+      <td>${escHtml(g.vendor)}</td>
       <td class="${isBest?'price-best':'price-high'}">$${g.price.toFixed(2)} ${isBest?'★':''}</td>
       <td><span class="avg-badge">avg $${avg}</span></td>
-      <td>${g.unit}</td>
+      <td>${escHtml(g.unit)}</td>
       <td>${g.prices.length} entr${g.prices.length===1?'y':'ies'}</td>
       <td>${g.lastDate||'—'}</td>
+      <td><button class="btn-outline btn-sm" title="Remove" onclick="removeVendorItem('${encodeURIComponent(g.ingredient).replace(/'/g,'%27')}','${encodeURIComponent(g.vendor).replace(/'/g,'%27')}')">✕</button></td>
     </tr>`;
   }).join('');
 }
