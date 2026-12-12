@@ -1750,6 +1750,29 @@ function normUnit(u) {
     .replace(/\bcases?\b/g,'case').replace(/\bdozens?\b/g,'dozen').replace(/\beach\b|\bea\b/g,'each');
   return u;
 }
+// What one unit holds, in base units: count (each), weight (oz) or volume (fl oz).
+// "35 lb jug" → weight 560, "dozen" → count 12, "case of 24" → count 24. Unknown → null.
+function unitInfo(u) {
+  const t = normUnit(u);
+  if(!t || t === 'n a') return null;
+  const num = parseFloat((t.match(/(\d+(?:\.\d+)?)/)||[])[1]) || 1;
+  const W = { lb:16, oz:1, kg:35.274, g:0.035274 };
+  const V = { gallon:128, quart:32, qt:32, pint:16, pt:16, liter:33.814, l:33.814, ml:0.033814, 'fl oz':1 };
+  if(/\bfl oz\b/.test(t)) return { dim:'vol', n:num };
+  for(const k of Object.keys(W)) if(new RegExp('\\b'+k+'\\b').test(t)) return { dim:'wt', n:num*W[k] };
+  for(const k of Object.keys(V)) if(new RegExp('\\b'+k+'s?\\b').test(t)) return { dim:'vol', n:num*V[k] };
+  if(/\bdozen\b/.test(t)) return { dim:'ct', n:num*12 };
+  if(/\b(ct|count|pack|pk|pcs?|pieces?)\b|\b(case|box|tray|bag|sleeve) of\b/.test(t)) return { dim:'ct', n:num };
+  if(/^(each|piece|unit)$/.test(t)) return { dim:'ct', n:1 };
+  return null;
+}
+// How many of the vendor's units equal qty of the buying unit (null if it can't tell)
+function convertQty(qty, fromUnit, toUnit) {
+  if(normUnit(fromUnit) === normUnit(toUnit)) return qty;
+  const a = unitInfo(fromUnit), b = unitInfo(toUnit);
+  if(!a || !b || a.dim !== b.dim) return null;
+  return qty * a.n / b.n;
+}
 function namesMatch(a, b) {
   a = normName(a); b = normName(b);
   if(!a || !b) return false;
@@ -1806,9 +1829,23 @@ function finalizeOrderSheet(parsed, vendors, guests) {
       const mine = logged.find(l => namesMatch(l.ingredient, item.name) && namesMatch(l.vendor, v)
         && normUnit(l.unit) && (normUnit(vp.unit).includes(normUnit(l.unit)) || normUnit(l.unit).includes(normUnit(vp.unit))));
       if(mine) { vp.price = Number(mine.price); vp.unit = mine.unit; vp.source = 'yours'; }
-      // Units that differ from the buying unit can't be multiplied safely
-      if(normUnit(vp.unit) !== normUnit(item.buyUnit) && vp.source !== 'yours') vp.unitMismatch = true;
-      vp.lineTotal = Math.round(vp.price * item.buyQty * 100) / 100;
+      // Turn the amount to buy into this vendor's unit (e.g. 220 each = 18.33 dozen)
+      const aiLine = parseFloat(vp.lineTotal) || 0;
+      const q = convertQty(item.buyQty, item.buyUnit, vp.unit);
+      if(q != null) {
+        vp.buyQtyInUnit = Math.round(q * 100) / 100;
+        vp.lineTotal = Math.round(vp.price * q * 100) / 100;
+        // If our math is far from the AI's own total, the AI likely mixed up its units
+        // (e.g. a count of cupcakes labeled as dozens). Keep its total and flag the line.
+        if(aiLine > 0 && (vp.lineTotal > aiLine * 3 || vp.lineTotal < aiLine / 3)) {
+          vp.unitMismatch = true;
+          vp.lineTotal = Math.round(aiLine * 100) / 100;
+        }
+      } else {
+        // Units can't be compared (e.g. "case" vs "each"): keep the AI's own line total and flag it
+        vp.unitMismatch = true;
+        vp.lineTotal = Math.round((aiLine > 0 ? aiLine : vp.price * item.buyQty) * 100) / 100;
+      }
     });
     const carried = vendors.filter(v => item.vendorPrices[v].lineTotal > 0).sort((a,b) => item.vendorPrices[a].lineTotal - item.vendorPrices[b].lineTotal);
     item.bestVendor = carried[0] || '';
@@ -1872,7 +1909,7 @@ async function analyzeMenuAndPrices() {
 CRITICAL RULES:
 1. Return prices for EVERY vendor listed — use null price (0.00) if a vendor likely does NOT carry that item
 2. Use realistic CURRENT US wholesale prices (${new Date().getFullYear()}) — be consistent
-2b. Price each item in the unit a caterer actually BUYS it in (buyUnit): e.g. "35 lb jug" for frying oil, "gallon", "case", "dozen", "each", "lb". The price is for ONE buyUnit, and buyQty is how many buyUnits to buy. price × buyQty must equal lineTotal.
+2b. Price each item in the unit a caterer actually BUYS it in (buyUnit): e.g. "35 lb jug" for frying oil, "gallon", "case", "dozen", "each", "lb". The price is for ONE buyUnit, and buyQty is how many buyUnits to buy. price × buyQty must equal lineTotal. Use the SAME buyUnit for every vendor of an item (if you think in dozens, buyQty must be dozens too).
 2c. Frying oil, fryer shortening and similar supplies are NOT eaten per guest. Size them by the fryer: about one 35 lb jug per fryer fill, plus one change of oil for long or high-volume service. Never price frying oil per lb of guest portion.
 2d. When the user gives KNOWN PRICES for an item and vendor, use that exact price and unit as the buyUnit for that vendor.
 3. Broadline distributors (Sysco, US Foods, GFS, PFG) carry most food items
