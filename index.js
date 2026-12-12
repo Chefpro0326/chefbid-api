@@ -376,6 +376,80 @@ async function handlePlanSync(c) {
 }
 app.post("/api/sync-plan", handlePlanSync);
 
+// ── Vendor Price Tracker: each user's prices saved to their account ──
+// One private file per user in Supabase Storage (bucket made on first use),
+// so prices follow the user to every device.
+const PRICE_BUCKET = "chefbid-data";
+let priceBucketReady = false;
+function storageHeaders(extra = {}) {
+  const h = { apikey: SB_SECRET, ...extra };
+  if(SB_SECRET.startsWith("eyJ")) h.Authorization = "Bearer " + SB_SECRET;
+  return h;
+}
+async function ensurePriceBucket() {
+  if(priceBucketReady) return;
+  const r = await fetch(SB_URL + "/storage/v1/bucket", {
+    method: "POST", headers: storageHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ id: PRICE_BUCKET, name: PRICE_BUCKET, public: false })
+  });
+  const t = await r.text();
+  if(!r.ok && !/exist|duplicate/i.test(t)) throw new Error("Storage " + r.status + ": " + t.slice(0, 120));
+  priceBucketReady = true;
+}
+const priceFile = (uid) => SB_URL + "/storage/v1/object/" + PRICE_BUCKET + "/prices/" + encodeURIComponent(uid) + ".json";
+function cleanPrices(list) {
+  if(!Array.isArray(list)) return null;
+  const str = (v, n) => String(v == null ? "" : v).replace(/[<>]/g, "").trim().slice(0, n);
+  return list.slice(0, 3000).map(v => ({
+    vendor: str(v && v.vendor, 60), ingredient: str(v && v.ingredient, 80),
+    price: Math.round(Number(v && v.price) * 100) / 100, unit: str(v && v.unit, 40) || "each",
+    date: /^\d{4}-\d{2}-\d{2}$/.test(String(v && v.date)) ? String(v.date) : new Date().toISOString().slice(0, 10),
+    source: str(v && v.source, 20)
+  })).filter(v => v.vendor && v.ingredient && v.price > 0 && v.price < 100000);
+}
+async function priceRequestUser(c) {
+  const origin = c.req.header("origin") || "";
+  if(!ALLOWED_ORIGINS.includes(origin)) return { res: c.json({ error: { message: "Not allowed." } }, 403) };
+  if(!SB_SECRET) return { res: c.json({ error: { message: "Saving to your account isn't set up on the server yet." } }, 503) };
+  const user = await getUser(c);
+  if(!user) return { res: signinError(c) };
+  return { user };
+}
+app.get("/api/prices", async (c) => {
+  const { user, res } = await priceRequestUser(c);
+  if(res) return res;
+  try {
+    await ensurePriceBucket();
+    const r = await fetch(priceFile(user.id), { headers: storageHeaders() });
+    const t = await r.text();
+    if(r.status === 404 || (r.status === 400 && /not.?found/i.test(t))) return c.json({ prices: [] });
+    if(!r.ok) throw new Error("Storage " + r.status + ": " + t.slice(0, 120));
+    return c.json({ prices: cleanPrices(JSON.parse(t)) || [] });
+  } catch(e) {
+    console.error("load prices", e.message);
+    return c.json({ error: { message: "Could not load your saved prices." } }, 502);
+  }
+});
+app.post("/api/prices", async (c) => {
+  const { user, res } = await priceRequestUser(c);
+  if(res) return res;
+  try {
+    const body = await c.req.json();
+    const prices = cleanPrices(body && body.prices);
+    if(!prices) return c.json({ error: { message: "No prices sent." } }, 400);
+    await ensurePriceBucket();
+    const r = await fetch(priceFile(user.id), {
+      method: "POST", headers: storageHeaders({ "Content-Type": "application/json", "x-upsert": "true" }),
+      body: JSON.stringify(prices)
+    });
+    if(!r.ok) throw new Error("Storage " + r.status + ": " + (await r.text()).slice(0, 120));
+    return c.json({ ok: true, count: prices.length });
+  } catch(e) {
+    console.error("save prices", e.message);
+    return c.json({ error: { message: "Could not save your prices to your account." } }, 502);
+  }
+});
+
 // Open chefbidpro.com/api/health in a browser to see whether the server is set up.
 app.get("/api/health", async (c) => {
   const E = process.env;
@@ -411,6 +485,10 @@ app.get("/api/health", async (c) => {
     out.event_counter_installed = /does not exist|Could not find/i.test(e.message) ? "no — run the second Supabase script"
       : /foreign key|violates/i.test(e.message) ? "yes" : "unknown — " + e.message.slice(0, 100);
   }
+  try {
+    await ensurePriceBucket();
+    out.price_saving = "ready";
+  } catch(e) { out.price_saving = "no — " + e.message.slice(0, 120); }
   return c.json(out);
 });
 app.post("/api/verify-subscription", handlePlanSync);
