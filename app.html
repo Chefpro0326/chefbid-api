@@ -1737,6 +1737,116 @@ function repairTruncatedJSON(str) {
 
 
 
+
+// ── PRICE HELPERS ──
+// The AI only estimates prices. The app itself applies the user's own logged
+// prices, checks every line as price × quantity, and flags vendors that don't
+// carry an item, so totals can be trusted.
+function normName(s) { return String(s||'').toLowerCase().replace(/['’]/g,'').replace(/[^a-z0-9]+/g,' ').trim(); }
+function normUnit(u) {
+  u = normName(u).replace(/\bgallons?\b|\bgals?\b/g,'gallon').replace(/\blbs?\b|\bpounds?\b/g,'lb')
+    .replace(/\bcases?\b/g,'case').replace(/\bdozens?\b/g,'dozen').replace(/\beach\b|\bea\b/g,'each');
+  return u;
+}
+function namesMatch(a, b) {
+  a = normName(a); b = normName(b);
+  if(!a || !b) return false;
+  if(a === b) return true;
+  // "frying oil" matches "Vegetable Frying Oil (35 lb jug)"; short words alone don't count
+  const short = a.length <= b.length ? a : b, long = a.length <= b.length ? b : a;
+  return short.length >= 4 && (' '+long+' ').includes(' '+short+' ');
+}
+// Latest logged price per ingredient + vendor from the Vendor Price Tracker
+function getLoggedPrices() {
+  if(typeof currentUser === 'undefined' || !currentUser) return [];
+  const log = DB.get('vendors_'+currentUser.email) || [];
+  const latest = {};
+  log.forEach(v => {
+    if(!v || !v.price) return;
+    const key = normName(v.ingredient)+'|'+normName(v.vendor);
+    if(!latest[key] || (v.date||'') >= (latest[key].date||'')) latest[key] = v;
+  });
+  return Object.values(latest);
+}
+function knownPricesForPrompt(vendors) {
+  const logged = getLoggedPrices().filter(l => vendors.some(v => namesMatch(v, l.vendor)));
+  if(!logged.length) return '';
+  return '\nKNOWN PRICES (the caterer\'s own recent prices — use these exactly, in this unit, whenever an item matches):\n' +
+    logged.slice(0, 60).map(l => `- ${l.ingredient} at "${l.vendor}": $${Number(l.price).toFixed(2)} per ${l.unit}`).join('\n') + '\n';
+}
+function finalizeOrderSheet(parsed, vendors, guests) {
+  const logged = getLoggedPrices();
+  parsed.items.forEach(item => {
+    item.vendorPrices = item.vendorPrices || {};
+    // How many buying units to buy (fall back to older answer shapes)
+    let qty = parseFloat(item.buyQty);
+    if(!(qty > 0)) {
+      const anyVp = Object.values(item.vendorPrices).find(vp => vp && vp.price > 0 && vp.lineTotal > 0);
+      if(parseFloat(item.totalLbs) > 0 && anyVp && normUnit(anyVp.unit) === 'lb') qty = parseFloat(item.totalLbs);
+      else if(anyVp) qty = anyVp.lineTotal / anyVp.price;
+      else qty = 0;
+    }
+    item.buyQty = Math.round(qty * 100) / 100;
+    if(!item.buyUnit) {
+      const anyVp = Object.values(item.vendorPrices).find(vp => vp && vp.price > 0);
+      item.buyUnit = anyVp?.unit || 'lb';
+    }
+    vendors.forEach(v => {
+      let vp = item.vendorPrices[v];
+      if(!vp || !(parseFloat(vp.price) > 0) || vp.unit === 'N/A') {
+        item.vendorPrices[v] = { price: 0, unit: 'N/A', lineTotal: 0, source: 'none' };
+        return;
+      }
+      vp.price = parseFloat(vp.price);
+      vp.unit = vp.unit || item.buyUnit;
+      vp.source = 'estimate';
+      // The user's own logged price wins when the item, vendor and unit match
+      const mine = logged.find(l => namesMatch(l.ingredient, item.name) && namesMatch(l.vendor, v)
+        && normUnit(l.unit) && (normUnit(vp.unit).includes(normUnit(l.unit)) || normUnit(l.unit).includes(normUnit(vp.unit))));
+      if(mine) { vp.price = Number(mine.price); vp.unit = mine.unit; vp.source = 'yours'; }
+      // Units that differ from the buying unit can't be multiplied safely
+      if(normUnit(vp.unit) !== normUnit(item.buyUnit) && vp.source !== 'yours') vp.unitMismatch = true;
+      vp.lineTotal = Math.round(vp.price * item.buyQty * 100) / 100;
+    });
+    const carried = vendors.filter(v => item.vendorPrices[v].lineTotal > 0).sort((a,b) => item.vendorPrices[a].lineTotal - item.vendorPrices[b].lineTotal);
+    item.bestVendor = carried[0] || '';
+    item.bestLineTotal = carried.length ? item.vendorPrices[carried[0]].lineTotal : 0;
+  });
+
+  // Vendor totals, counting items each vendor doesn't carry
+  parsed.vendorTotals = {};
+  parsed.vendorMissing = {};
+  vendors.forEach(v => {
+    parsed.vendorTotals[v] = 0; parsed.vendorMissing[v] = 0;
+    parsed.items.forEach(item => {
+      const lt = item.vendorPrices[v].lineTotal;
+      if(lt > 0) parsed.vendorTotals[v] += lt; else parsed.vendorMissing[v]++;
+    });
+    parsed.vendorTotals[v] = Math.round(parsed.vendorTotals[v] * 100) / 100;
+  });
+  const full = vendors.filter(v => parsed.vendorMissing[v] === 0).sort((a,b) => parsed.vendorTotals[a] - parsed.vendorTotals[b]);
+  const splitTotal = Math.round(parsed.items.reduce((a,i) => a + (i.bestLineTotal||0), 0) * 100) / 100;
+  if(full.length) {
+    parsed.bestVendor = full[0];
+    parsed.bestTotal = parsed.vendorTotals[full[0]];
+    parsed.splitOrder = false;
+    const pricier = full[full.length-1];
+    parsed.bestVendorReason = 'Lowest total among vendors that carry every item';
+    parsed.savingsNote = full.length > 1 ? full[0]+' saves $'+(parsed.vendorTotals[pricier]-parsed.bestTotal).toFixed(2)+' vs '+pricier : '';
+  } else {
+    // Nobody carries everything: food cost = each item bought where it's cheapest
+    parsed.bestVendor = 'Split order';
+    parsed.bestTotal = splitTotal;
+    parsed.splitOrder = true;
+    parsed.bestVendorReason = 'No single vendor carries every item, so each item is priced at the vendor where it costs least.';
+    parsed.savingsNote = '';
+  }
+  const noPrice = parsed.items.filter(i => !(i.bestLineTotal > 0)).map(i => i.name);
+  parsed.unpricedItems = noPrice;
+  parsed.costPerPersonBest = guests ? parsed.bestTotal / guests : 0;
+  return parsed;
+}
+
 async function analyzeMenuAndPrices() {
   const menu    = document.getElementById('evRecipe').value.trim();
   const guests  = parseInt(document.getElementById('evGuests').value) || 0;
@@ -1759,7 +1869,10 @@ async function analyzeMenuAndPrices() {
 
 CRITICAL RULES:
 1. Return prices for EVERY vendor listed — use null price (0.00) if a vendor likely does NOT carry that item
-2. Use realistic 2025 US wholesale market prices — be consistent
+2. Use realistic CURRENT US wholesale prices (${new Date().getFullYear()}) — be consistent
+2b. Price each item in the unit a caterer actually BUYS it in (buyUnit): e.g. "35 lb jug" for frying oil, "gallon", "case", "dozen", "each", "lb". The price is for ONE buyUnit, and buyQty is how many buyUnits to buy. price × buyQty must equal lineTotal.
+2c. Frying oil, fryer shortening and similar supplies are NOT eaten per guest. Size them by the fryer: about one 35 lb jug per fryer fill, plus one change of oil for long or high-volume service. Never price frying oil per lb of guest portion.
+2d. When the user gives KNOWN PRICES for an item and vendor, use that exact price and unit as the buyUnit for that vendor.
 3. Broadline distributors (Sysco, US Foods, GFS, PFG) carry most food items
 4. Wholesale clubs (Costco, Sam's Club) focus on bulk proteins, dairy, produce — they do NOT carry specialty restaurant items like egg roll wrappers, specialty sauces, or restaurant-specific supplies
 5. Local wholesale markets focus on fresh produce and may not carry packaged/specialty items
@@ -1778,11 +1891,11 @@ Vendor types: ${vendorDescriptions}
 
 IMPORTANT: Every single vendor must have a price entry for every single ingredient. Never leave a vendor out.
 
-For each menu item: standard catering portion per person, total for ${guests} guests (+10% waste), price from each vendor.
+For each menu item: standard catering portion per person, total for ${guests} guests (+10% waste), how many buying units to purchase, and the price per buying unit from each vendor.
 bestVendor = vendor with lowest lineTotal for that item.
-
+${knownPricesForPrompt(vendors)}
 Respond with ONLY this JSON:
-{"guests":${guests},"serviceType":"${svcLabel}","items":[{"name":"ITEM","portionPerPerson":"X oz","portionOz":X,"totalNeeded":"X lbs","totalLbs":X,"vendorPrices":{"VENDOR":{"price":X.XX,"unit":"lb","lineTotal":X.XX}},"bestVendor":"VENDOR","bestLineTotal":X.XX}],"vendorTotals":{"VENDOR":X.XX},"bestVendor":"VENDOR","bestTotal":X.XX,"bestVendorReason":"text","savingsNote":"text","costPerPersonBest":X.XX}`;
+{"guests":${guests},"serviceType":"${svcLabel}","items":[{"name":"ITEM","portionPerPerson":"X oz","totalNeeded":"X lbs","buyQty":X,"buyUnit":"lb","vendorPrices":{"VENDOR":{"price":X.XX,"unit":"lb","lineTotal":X.XX}},"bestVendor":"VENDOR","bestLineTotal":X.XX}],"vendorTotals":{"VENDOR":X.XX},"bestVendor":"VENDOR","bestTotal":X.XX,"bestVendorReason":"text","savingsNote":"text","costPerPersonBest":X.XX}`;
 
   try {
     const controller = new AbortController();
@@ -1846,40 +1959,6 @@ Respond with ONLY this JSON:
 
     if(!parsed.items?.length) { showOrderError('No menu items returned. Try a more specific menu description.'); return; }
 
-    // Defensive: compute vendorTotals locally if AI omitted or truncated it
-    if(!parsed.vendorTotals || !Object.keys(parsed.vendorTotals).length) {
-      parsed.vendorTotals = {};
-      vendors.forEach(v => { parsed.vendorTotals[v] = 0; });
-      parsed.items.forEach(item => {
-        vendors.forEach(v => {
-          const vp = item.vendorPrices?.[v];
-          if(vp?.lineTotal) parsed.vendorTotals[v] = (parsed.vendorTotals[v]||0) + vp.lineTotal;
-        });
-      });
-    }
-    // Compute bestVendor locally if missing
-    if(!parsed.bestVendor || !parsed.bestTotal) {
-      const sorted = Object.entries(parsed.vendorTotals).filter(([,v])=>v>0).sort((a,b)=>a[1]-b[1]);
-      if(sorted.length) {
-        parsed.bestVendor   = sorted[0][0];
-        parsed.bestTotal    = sorted[0][1];
-        const worst = sorted[sorted.length-1];
-        parsed.savingsNote  = parsed.savingsNote || (sorted.length > 1 ? sorted[0][0]+' saves $'+(worst[1]-sorted[0][1]).toFixed(2)+' vs '+worst[0] : '');
-        parsed.bestVendorReason = parsed.bestVendorReason || 'Lowest total cost across all items';
-      }
-    }
-    // Compute costPerPersonBest locally if missing
-    if(!parsed.costPerPersonBest && parsed.bestTotal && guests) {
-      parsed.costPerPersonBest = parsed.bestTotal / guests;
-    }
-    // Compute bestLineTotal per item if missing
-    parsed.items.forEach(item => {
-      if(!item.bestLineTotal || !item.bestVendor) {
-        const prices = Object.entries(item.vendorPrices||{}).filter(([,vp])=>vp?.lineTotal).sort((a,b)=>a[1].lineTotal-b[1].lineTotal);
-        if(prices.length) { item.bestVendor = prices[0][0]; item.bestLineTotal = prices[0][1].lineTotal; }
-      }
-    });
-
     // Normalize vendor keys to exactly match user-typed names
     vendors.forEach(v => {
       const vNorm = v.toLowerCase().replace(/\s+/g,'');
@@ -1901,6 +1980,8 @@ Respond with ONLY this JSON:
         });
       }
     });
+
+    finalizeOrderSheet(parsed, vendors, guests);
 
     aiOrderSheet = parsed;
     // Keep aiVendorPrices populated for runAnalysis vendorSummary
@@ -1970,17 +2051,20 @@ function renderOrderSheet(data, vendors) {
   const rows = data.items.map(item => {
     const vCells = vendors.map(v => {
       const vp = item.vendorPrices?.[v];
-      if(!vp) return `<td style="${tdRight};color:var(--ink-dim)">—</td><td style="${tdRight};color:var(--ink-dim)">—</td>`;
+      if(!vp || !(vp.price > 0)) return `<td style="${tdRight};color:var(--ink-dim)">not carried</td><td style="${tdRight};color:var(--ink-dim)">—</td>`;
       const isBest = v === item.bestVendor;
       const cellStyle = isBest ? tdBest : tdRight;
-      return `<td style="${cellStyle}">$${vp.price.toFixed(2)}/${vp.unit}${isBest?' ★':''}</td>
+      const tag = vp.source === 'yours'
+        ? '<br><span style="font-size:0.66rem;color:var(--green)">your price</span>'
+        : '<br><span style="font-size:0.66rem;color:var(--ink-dim)">AI estimate'+(vp.unitMismatch?' · check unit':'')+'</span>';
+      return `<td style="${cellStyle}">$${vp.price.toFixed(2)}/${vp.unit}${isBest?' ★':''}${tag}</td>
               <td style="${cellStyle}">$${vp.lineTotal.toFixed(2)}${isBest?' ★':''}</td>`;
     }).join('');
 
     return `<tr>
       <td style="${td}"><strong>${item.name}</strong></td>
       <td style="${tdRight}">${item.portionPerPerson}</td>
-      <td style="${tdRight};color:var(--gold);font-weight:700">${item.totalNeeded}</td>
+      <td style="${tdRight};color:var(--gold);font-weight:700">${item.totalNeeded}${item.buyQty>0 && item.buyUnit ? `<br><span style="font-size:0.7rem;font-weight:400;color:var(--ink-mid)">buy ${item.buyQty} × ${item.buyUnit}</span>` : ''}</td>
       ${vCells}
       <td style="${tdBest}">$${item.bestLineTotal?.toFixed(2)||'—'}<br><span style="font-size:0.7rem;font-weight:400;color:var(--green)">${item.bestVendor||''}</span></td>
     </tr>`;
@@ -1990,8 +2074,9 @@ function renderOrderSheet(data, vendors) {
   const vendorTotalCells = vendors.map(v => {
     const t = data.vendorTotals?.[v];
     const isBest = v === data.bestVendor;
+    const miss = data.vendorMissing?.[v] || 0;
     return `<td colspan="2" style="${isBest?tdBest:tdRight};background:var(--bg2);font-size:0.9rem">
-      ${t != null ? '$'+t.toFixed(2) : '—'}${isBest?' ★ BEST':''}
+      ${t != null ? '$'+t.toFixed(2) : '—'}${isBest?' ★ BEST':''}${miss ? `<br><span style="font-size:0.7rem;color:var(--red)">missing ${miss} item${miss===1?'':'s'}</span>` : ''}
     </td>`;
   }).join('');
 
@@ -2014,22 +2099,26 @@ function renderOrderSheet(data, vendors) {
 
   // ── SUMMARY ──
   const vTotals = Object.entries(data.vendorTotals||{}).sort((a,b)=>a[1]-b[1]);
-  const best = vTotals[0];
-  const worst = vTotals[vTotals.length-1];
-  const savings = best && worst ? worst[1]-best[1] : 0;
+  const fullTotals = vTotals.filter(([v]) => !(data.vendorMissing?.[v]));
+  const best = fullTotals[0];
+  const worst = fullTotals[fullTotals.length-1];
+  const savings = !data.splitOrder && best && worst ? worst[1]-best[1] : 0;
+  const unpriced = (data.unpricedItems||[]).length ? `<span style="display:block;margin-top:4px;color:var(--red);font-size:0.8rem">No vendor price for: ${data.unpricedItems.join(', ')}. Add these to the total yourself.</span>` : '';
 
   summEl.innerHTML = `
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px">
       ${vTotals.map(([v,t]) => `
         <div class="cost-tile ${v===data.bestVendor?'gold':''}">
           <span class="amt" style="font-size:${v===data.bestVendor?'1.9':'1.5'}rem">$${t.toFixed(2)}</span>
-          <div class="lbl">${v}${v===data.bestVendor?' ★ BEST':''}</div>
+          <div class="lbl">${v}${v===data.bestVendor?' ★ BEST':''}${data.vendorMissing?.[v] ? ' · missing '+data.vendorMissing[v] : ''}</div>
         </div>`).join('')}
     </div>
     <div style="background:var(--green-bg);border:1px solid rgba(39,115,90,0.25);border-radius:8px;padding:12px 16px">
       <strong style="color:var(--green)">✓ Best deal: ${data.bestVendor} — $${data.bestTotal?.toFixed(2)} total food cost</strong><br>
       <span style="color:var(--ink-mid);font-size:0.84rem">${data.bestVendorReason||''}</span><br>
       ${savings > 0.5 ? `<span style="color:var(--ink-dim);font-size:0.82rem">Saves $${savings.toFixed(2)} vs ${worst[0]}</span>` : ''}
+      ${unpriced}
+      <span style="display:block;margin-top:4px;color:var(--ink-dim);font-size:0.75rem">Prices marked "AI estimate" are guesses. Log your real prices in the Vendor Price Tracker and they'll be used next time.</span>
       <span style="display:block;margin-top:4px;font-family:'DM Mono',monospace;font-size:0.75rem;color:var(--ink-dim)">
         $${data.costPerPersonBest?.toFixed(2)||'—'} per person food cost (best vendor)
       </span>
