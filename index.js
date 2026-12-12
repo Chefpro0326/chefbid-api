@@ -194,6 +194,14 @@ app.get("/app.html", (c) => {
   } catch(e) { return c.text("Not found", 404); }
 });
 
+// Test page for the new pricing (real buying units). Not linked anywhere.
+app.get("/app-test", (c) => {
+  try {
+    const html = page("./app-test.html");
+    return c.html(html, 200, noCache);
+  } catch(e) { return c.text("Not found", 404); }
+});
+
 // /app2 was the Phase 2 test address; it now lives at /app.
 app.get("/app2", (c) => c.redirect("/app", 301));
 
