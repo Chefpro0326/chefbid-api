@@ -1767,11 +1767,26 @@ function unitInfo(u) {
   return null;
 }
 // How many of the vendor's units equal qty of the buying unit (null if it can't tell)
-function convertQty(qty, fromUnit, toUnit) {
+// density: weight-oz per fluid-oz, lets pounds and gallons convert (oil ≈ 7.7 lb per gallon)
+function convertQty(qty, fromUnit, toUnit, density) {
   if(normUnit(fromUnit) === normUnit(toUnit)) return qty;
-  const a = unitInfo(fromUnit), b = unitInfo(toUnit);
-  if(!a || !b || a.dim !== b.dim) return null;
-  return qty * a.n / b.n;
+  // For frying oil, a case, jug or box with no size is the usual 35 lb container
+  const oilBox = u => (density && /\b(case|cs|jug|jib|cube|box|container|pail|tub|bib)\b/.test(normUnit(u))) ? {dim:'wt', n:560} : null;
+  const a = unitInfo(fromUnit) || oilBox(fromUnit), b = unitInfo(toUnit) || oilBox(toUnit);
+  if(!a || !b) return null;
+  if(a.dim === b.dim) return qty * a.n / b.n;
+  if(density && a.dim === 'vol' && b.dim === 'wt') return qty * a.n * density / b.n;
+  if(density && a.dim === 'wt' && b.dim === 'vol') return qty * a.n / density / b.n;
+  return null;
+}
+const OIL_DENSITY = 7.7 * 16 / 128;   // 7.7 lb per gallon
+// Frying oil is sized by the fryer, not by the guest: about 1 gallon per 25 guests, never under 5 gallons.
+function fryingOilGallons(guests) { return Math.max(5, Math.ceil((guests || 0) / 25)); }
+function isFryingOil(item, menu) {
+  const n = normName(item.name);
+  if(!/\b(oil|shortening|lard)\b/.test(n) || /\b(olive|sesame|truffle|spray|chili|coconut)\b/.test(n)) return false;
+  if(/\b(fry|fryer|frying|fried|deep)\b/.test(n)) return true;
+  return /fried|\bfry\b|fries|deep[- ]?fr|tempura|wings|fritter|hush ?pupp|egg ?rolls?|catfish|tenders|beignet|funnel cake|chicharr/i.test(menu || '');
 }
 function namesMatch(a, b) {
   a = normName(a); b = normName(b);
@@ -1799,7 +1814,7 @@ function knownPricesForPrompt(vendors) {
   return '\nKNOWN PRICES (the caterer\'s own recent prices — use these exactly, in this unit, whenever an item matches):\n' +
     logged.slice(0, 60).map(l => `- ${l.ingredient} at "${l.vendor}": $${Number(l.price).toFixed(2)} per ${l.unit}`).join('\n') + '\n';
 }
-function finalizeOrderSheet(parsed, vendors, guests) {
+function finalizeOrderSheet(parsed, vendors, guests, menu) {
   const logged = getLoggedPrices();
   parsed.items.forEach(item => {
     item.vendorPrices = item.vendorPrices || {};
@@ -1816,6 +1831,22 @@ function finalizeOrderSheet(parsed, vendors, guests) {
       const anyVp = Object.values(item.vendorPrices).find(vp => vp && vp.price > 0);
       item.buyUnit = anyVp?.unit || 'lb';
     }
+    // Frying oil: make sure there's enough to fill and refresh the fryer
+    item.isOil = isFryingOil(item, menu);
+    if(item.isOil) {
+      const needGal = fryingOilGallons(guests);
+      const haveGal = convertQty(item.buyQty, item.buyUnit, 'gallon', OIL_DENSITY);
+      if(haveGal == null || haveGal < needGal) {
+        let q = convertQty(needGal, 'gallon', item.buyUnit, OIL_DENSITY);
+        if(q == null) { item.buyUnit = 'gallon'; q = needGal; }
+        // Jugs, cases and boxes come whole
+        if(!/^(gallon|lb|oz|quart|qt|liter|l)$/.test(normUnit(item.buyUnit))) q = Math.ceil(q - 0.01);
+        item.buyQty = Math.round(q * 100) / 100;
+        item.totalNeeded = needGal + ' gal for the fryer';
+        item.portionPerPerson = '—';
+        item.oilAdjusted = true;
+      }
+    }
     vendors.forEach(v => {
       let vp = item.vendorPrices[v];
       if(!vp || !(parseFloat(vp.price) > 0) || vp.unit === 'N/A') {
@@ -1831,16 +1862,21 @@ function finalizeOrderSheet(parsed, vendors, guests) {
       if(mine) { vp.price = Number(mine.price); vp.unit = mine.unit; vp.source = 'yours'; }
       // Turn the amount to buy into this vendor's unit (e.g. 220 each = 18.33 dozen)
       const aiLine = parseFloat(vp.lineTotal) || 0;
-      const q = convertQty(item.buyQty, item.buyUnit, vp.unit);
+      let q = convertQty(item.buyQty, item.buyUnit, vp.unit, item.isOil ? OIL_DENSITY : 0);
       if(q != null) {
+        // Jugs, cases, boxes and dozens are bought whole
+        if(q > 0 && !/^(lb|oz|kg|g|gallon|quart|qt|pint|pt|liter|l|ml|fl oz|each)$/.test(normUnit(vp.unit))) q = Math.ceil(q - 0.01);
         vp.buyQtyInUnit = Math.round(q * 100) / 100;
         vp.lineTotal = Math.round(vp.price * q * 100) / 100;
         // If our math is far from the AI's own total, the AI likely mixed up its units
         // (e.g. a count of cupcakes labeled as dozens). Keep its total and flag the line.
-        if(aiLine > 0 && (vp.lineTotal > aiLine * 3 || vp.lineTotal < aiLine / 3)) {
+        if(aiLine > 0 && !item.oilAdjusted && (vp.lineTotal > aiLine * 3 || vp.lineTotal < aiLine / 3)) {
           vp.unitMismatch = true;
           vp.lineTotal = Math.round(aiLine * 100) / 100;
         }
+      } else if(item.oilAdjusted) {
+        vp.unitMismatch = true;
+        vp.lineTotal = Math.round(vp.price * item.buyQty * 100) / 100;
       } else {
         // Units can't be compared (e.g. "case" vs "each"): keep the AI's own line total and flag it
         vp.unitMismatch = true;
@@ -1910,7 +1946,7 @@ CRITICAL RULES:
 1. Return prices for EVERY vendor listed — use null price (0.00) if a vendor likely does NOT carry that item
 2. Use realistic CURRENT US wholesale prices (${new Date().getFullYear()}) — be consistent
 2b. Price each item in the unit a caterer actually BUYS it in (buyUnit): e.g. "35 lb jug" for frying oil, "gallon", "case", "dozen", "each", "lb". The price is for ONE buyUnit, and buyQty is how many buyUnits to buy. price × buyQty must equal lineTotal. Use the SAME buyUnit for every vendor of an item (if you think in dozens, buyQty must be dozens too).
-2c. Frying oil, fryer shortening and similar supplies are NOT eaten per guest. Size them by the fryer: about one 35 lb jug per fryer fill, plus one change of oil for long or high-volume service. Never price frying oil per lb of guest portion.
+2c. Frying oil, fryer shortening and similar supplies are NOT eaten per guest. Size them by the fryer, not the guest count: about 1 gallon per 25 guests and never under 5 gallons (200 guests ≈ 8 gallons, two 35 lb jugs). Whenever the menu has fried food, include frying oil as its own item.
 2d. When the user gives KNOWN PRICES for an item and vendor, use that exact price and unit as the buyUnit for that vendor.
 3. Broadline distributors (Sysco, US Foods, GFS, PFG) carry most food items
 4. Wholesale clubs (Costco, Sam's Club) focus on bulk proteins, dairy, produce — they do NOT carry specialty restaurant items like egg roll wrappers, specialty sauces, or restaurant-specific supplies
@@ -2020,7 +2056,7 @@ Respond with ONLY this JSON:
       }
     });
 
-    finalizeOrderSheet(parsed, vendors, guests);
+    finalizeOrderSheet(parsed, vendors, guests, menu);
 
     aiOrderSheet = parsed;
     // Keep aiVendorPrices populated for runAnalysis vendorSummary
